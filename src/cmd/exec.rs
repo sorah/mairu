@@ -1,7 +1,8 @@
 #[derive(clap::Args, Debug, Clone)]
 pub struct ExecArgs {
     /// 'role' parameter to query your credential server.
-    /// For AWS SSO servers, this is formatted like "${account_id}/${permission_set_name}"
+    /// For AWS SSO servers, this is formatted like "${account_id}/${permission_set_name}"; the account may also be
+    /// given by its name, as listed by `list-roles`.
     ///
     /// Automatic role selection based on .mairu.json file is enabled when 'auto' is specified.
     role: String,
@@ -269,6 +270,22 @@ async fn inform_executor(
     Ok(())
 }
 
+/// `args.role` with an account named by name resolved to its account id, logging in first when needed.
+async fn resolve_account_name(
+    agent: &mut crate::agent::AgentConn,
+    args: &ExecArgs,
+) -> Result<String, anyhow::Error> {
+    let server_id = args.server.as_deref().unwrap_or_default();
+    let roles = match crate::cmd::list_roles::roles_of(agent, server_id).await {
+        Err(e) if e.code() == tonic::Code::NotFound => {
+            login(agent, args).await?;
+            crate::cmd::list_roles::roles_of(agent, server_id).await?
+        }
+        r => r?,
+    };
+    crate::cmd::list_roles::resolve_account_name(&roles, &args.role).map_err(anyhow::Error::msg)
+}
+
 #[tracing::instrument(name = "run_sidecar", skip_all)]
 async fn do_sidecar_inner(mut args: ExecArgs) -> Result<SidecarHandler, anyhow::Error> {
     let mut agent = crate::cmd::agent::connect_or_start().await?;
@@ -277,6 +294,9 @@ async fn do_sidecar_inner(mut args: ExecArgs) -> Result<SidecarHandler, anyhow::
         resolve_auto(&mut args).await?;
     } else if args.server.is_none() {
         anyhow::bail!("--server is required (except when role = 'auto') but not given");
+    }
+    if crate::cmd::list_roles::may_name_account(&args.role) {
+        args.role = resolve_account_name(&mut agent, &args).await?;
     }
 
     let mut initial_expiry = None;

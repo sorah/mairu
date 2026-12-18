@@ -257,6 +257,8 @@ message ListRolesResponse {
     message Role {
       string name = 1;
       string description = 2;
+      // The AWS account's name, such as "prd", when the server knows it.
+      string account_name = 3;
     }
     string server_id = 1;
     string server_url = 2;

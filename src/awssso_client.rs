@@ -243,6 +243,7 @@ async fn list_accounts_account(
             roles.push(crate::client::ListRolesItem {
                 name: format!("{account_id}/{role_name}"),
                 description: Some(format!("{account_name} ({account_email})")),
+                account_name: account.account_name().map(str::to_owned),
             })
         }
     }
