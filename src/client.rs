@@ -109,6 +109,8 @@ impl ListRolesResponse {
 pub struct ListRolesItem {
     pub name: String,
     pub description: Option<String>,
+    #[serde(default)]
+    pub account_name: Option<String>,
 }
 
 impl From<&ListRolesItem> for crate::proto::list_roles_response::item::Role {
@@ -116,6 +118,7 @@ impl From<&ListRolesItem> for crate::proto::list_roles_response::item::Role {
         crate::proto::list_roles_response::item::Role {
             name: role.name.clone(),
             description: role.description.clone().unwrap_or_default(),
+            account_name: role.account_name.clone().unwrap_or_default(),
         }
     }
 }

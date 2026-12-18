@@ -1,10 +1,11 @@
-#[derive(clap::Args, Debug)]
+#[derive(clap::Args, Debug, Clone)]
 pub struct CredentialProcessArgs {
     /// Credential server ID or URL to use.
     server: String,
 
     /// 'role' parameter to query your credential server.
-    /// For AWS SSO servers, this is formatted like "${account_id}/${permission_set_name}"
+    /// For AWS SSO servers, this is formatted like "${account_id}/${permission_set_name}"; the account may also be
+    /// given by its name.
     role: String,
 
     /// Disable credential cache on mairu agent.
@@ -32,6 +33,13 @@ pub struct CredentialProcessArgs {
 #[tokio::main]
 pub async fn run(args: &CredentialProcessArgs) -> Result<(), anyhow::Error> {
     let mut agent = crate::cmd::agent::connect_or_start().await?;
+    let mut args = args.clone();
+    if crate::cmd::list_roles::may_name_account(&args.role) {
+        let roles = crate::cmd::list_roles::roles_of(&mut agent, &args.server).await?;
+        args.role = crate::cmd::list_roles::resolve_account_name(&roles, &args.role)
+            .map_err(anyhow::Error::msg)?;
+    }
+    let args = &args;
 
     let query = match args.assume_role {
         Some(ref assume_role) => Some(crate::proto::assume_role_request::Query::Rolespec(
