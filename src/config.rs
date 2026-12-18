@@ -190,6 +190,24 @@ impl Server {
         Ok(retval)
     }
 
+    /// `server` when given, otherwise the id of the only server in servers.d.
+    pub async fn id_or_sole(server: Option<&str>) -> crate::Result<String> {
+        if let Some(server) = server {
+            return Ok(server.to_owned());
+        }
+        match Self::find_all_from_fs().await?.as_slice() {
+            [only] => Ok(only.id().to_owned()),
+            [] => Err(crate::Error::UserError(
+                "no server is configured in servers.d".to_owned(),
+            )),
+            all => Err(crate::Error::UserError(format!(
+                "give a server; {} are configured: {}",
+                all.len(),
+                all.iter().map(|s| s.id()).collect::<Vec<_>>().join(", ")
+            ))),
+        }
+    }
+
     pub async fn find_from_fs(query: &str) -> crate::Result<Self> {
         let mut d = match tokio::fs::read_dir(config_dir().join("servers.d")).await {
             Ok(r) => r,

@@ -6,7 +6,8 @@ pub struct ExecArgs {
     /// Automatic role selection based on .mairu.json file is enabled when 'auto' is specified.
     role: String,
 
-    /// Credential server ID or URL to use. Not required when using 'auto' role.
+    /// Credential server ID or URL to use. Not required when using 'auto' role, or when only one server is
+    /// configured.
     #[arg(long, env = "MAIRU_SERVER")]
     server: Option<String>,
 
@@ -236,7 +237,7 @@ async fn do_sidecar_inner(mut args: ExecArgs) -> Result<SidecarHandler, anyhow::
     if args.role == "auto" {
         resolve_auto(&mut args).await?;
     } else if args.server.is_none() {
-        anyhow::bail!("--server is required (except when role = 'auto') but not given");
+        args.server = Some(crate::config::Server::id_or_sole(None).await?);
     }
 
     let mut initial_expiry = None;
@@ -508,7 +509,7 @@ async fn login(agent: &mut crate::agent::AgentConn, args: &ExecArgs) -> Result<(
     if !args.no_login {
         let login_args = crate::cmd::login::LoginArgs {
             oauth_grant_type: args.oauth_grant_type,
-            server_name: args.server.as_ref().unwrap().to_owned(),
+            server_name: args.server.clone(),
         };
         crate::cmd::login::login(agent, &login_args).await
     } else {

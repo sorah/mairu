@@ -4,8 +4,8 @@ pub struct LoginArgs {
     #[arg(long)]
     pub oauth_grant_type: Option<crate::config::OAuthGrantType>,
 
-    /// Credential server ID or URL to use.
-    pub server_name: String,
+    /// Credential server ID or URL to use. Not required when only one server is configured.
+    pub server_name: Option<String>,
 }
 
 #[tokio::main]
@@ -18,7 +18,8 @@ pub async fn login(
     agent: &mut crate::agent::AgentConn,
     args: &LoginArgs,
 ) -> Result<(), anyhow::Error> {
-    let mut server = get_server(agent, &args.server_name).await?;
+    let server_name = crate::config::Server::id_or_sole(args.server_name.as_deref()).await?;
+    let mut server = get_server(agent, &server_name).await?;
     if server.aws_sso.is_some() && server.oauth.is_none() {
         agent
             .refresh_aws_sso_client_registration(
@@ -28,7 +29,7 @@ pub async fn login(
                 },
             )
             .await?;
-        server = get_server(agent, &args.server_name).await?;
+        server = get_server(agent, &server_name).await?;
     }
     server.validate()?;
 
