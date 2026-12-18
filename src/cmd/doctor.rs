@@ -737,8 +737,26 @@ mod headless {
             ),
             Err(e) => {
                 println!("  tty           none ({e})");
-                if asks {
-                    warnings.push("there is no terminal here, so a password prompt cannot be shown when no desktop authentication agent can ask".to_owned());
+                let tmux = crate::polkit_tty_agent::TMUX;
+                match crate::polkit_tty_agent::tmux_socket()
+                    .map(|_| crate::polkit_tty_agent::check_tmux())
+                {
+                    Some(Ok(facts)) => println!(
+                        "  tmux popup    {tmux} {}:{} {:04o} ✓",
+                        user_name(facts.uid),
+                        group_name(facts.gid),
+                        facts.mode
+                    ),
+                    Some(Err(e)) => {
+                        println!("  tmux popup    {tmux} ✗ {e}");
+                        if asks {
+                            warnings.push(format!("there is no terminal here and {tmux} cannot be used ({e}), so a password prompt cannot be shown when no desktop authentication agent can ask"));
+                        }
+                    }
+                    None if asks => {
+                        warnings.push("there is no terminal here, so a password prompt cannot be shown when no desktop authentication agent can ask".to_owned());
+                    }
+                    None => {}
                 }
             }
         }

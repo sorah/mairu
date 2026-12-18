@@ -4,6 +4,9 @@
 /// Never looked up through `PATH`, which is attacker-controlled: this program receives the password.
 pub const PKTTYAGENT: &str = "/usr/bin/pkttyagent";
 
+/// Opens a popup for pkttyagent when there is no terminal but a tmux session; never looked up through `PATH`.
+pub const TMUX: &str = "/usr/bin/tmux";
+
 #[cfg(target_os = "linux")]
 const REGISTRATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -59,14 +62,25 @@ where
     Fut: std::future::Future<Output = tonic::Result<T>>,
 {
     let _guard = FALLBACK_LOCK.lock().await;
-    let agent = match TtyAgent::register().await {
+    let notice = notice(refusal);
+    let agent = match Prompter::register(&notice).await {
         Ok(agent) => agent,
         Err(e) => {
             tracing::info!(err = %e, "Cannot prompt through pkttyagent");
             return Some(Err(e.into_status(refusal)));
         }
     };
-    crate::terminal::send(&notice(refusal)).await;
+    match agent {
+        Prompter::Tty(_) => crate::terminal::send(&notice).await,
+        Prompter::Popup(_) => {
+            crate::terminal::send(concat!(
+                ":: ",
+                env!("CARGO_PKG_NAME"),
+                " :: Enter your password in the tmux popup."
+            ))
+            .await
+        }
+    }
     let retval = rpc(Attempt::Retry).await;
     drop(agent);
     Some(retval)
@@ -88,10 +102,14 @@ where
 
 #[derive(Debug, thiserror::Error)]
 pub enum FallbackError {
-    #[error("there is no terminal to ask for a password on; run the command in a terminal")]
+    #[error(
+        "there is no terminal or tmux session to ask for a password in; run the command in a terminal"
+    )]
     NoTerminal,
     #[error("{PKTTYAGENT} cannot be used: {0}")]
     Untrusted(#[from] PathError),
+    #[error("{TMUX} cannot be used: {0}")]
+    UntrustedTmux(#[source] PathError),
     #[error("failed to start {PKTTYAGENT}: {0}")]
     Spawn(#[source] std::io::Error),
     #[error("{PKTTYAGENT} did not register: {0}")]
@@ -173,6 +191,11 @@ pub fn check_pkttyagent() -> Result<FileFacts, PathError> {
     check_trusted_path(std::path::Path::new(PKTTYAGENT), FileFacts::lstat)
 }
 
+/// [`TMUX`] must pass the same checks as [`PKTTYAGENT`].
+pub fn check_tmux() -> Result<FileFacts, PathError> {
+    check_trusted_path(std::path::Path::new(TMUX), FileFacts::lstat)
+}
+
 pub fn check_trusted_path(
     path: &std::path::Path,
     lstat: impl Fn(&std::path::Path) -> std::io::Result<FileFacts>,
@@ -235,10 +258,36 @@ struct TtyAgent {
     child: Option<std::process::Child>,
 }
 
+/// Where pkttyagent asks: this process's terminal, or a tmux popup when there is none.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+enum Prompter {
+    Tty(#[allow(dead_code)] TtyAgent),
+    Popup(#[allow(dead_code)] PopupAgent),
+}
+
+#[cfg(target_os = "linux")]
+impl Prompter {
+    async fn register(notice: &str) -> Result<Self, FallbackError> {
+        match prepare(open_tty(), FileFacts::lstat) {
+            Ok(tty) => TtyAgent::register(tty).await.map(Self::Tty),
+            Err(FallbackError::NoTerminal) => match tmux_socket() {
+                Some(socket) => PopupAgent::register(socket, notice).await.map(Self::Popup),
+                None => Err(FallbackError::NoTerminal),
+            },
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// The tmux server a popup would open on, from `TMUX`.
+pub fn tmux_socket() -> Option<std::ffi::OsString> {
+    std::env::var_os("TMUX").filter(|v| !v.is_empty())
+}
+
 #[cfg(target_os = "linux")]
 impl TtyAgent {
-    async fn register() -> Result<Self, FallbackError> {
-        let tty = prepare(open_tty(), FileFacts::lstat)?;
+    async fn register(tty: std::fs::File) -> Result<Self, FallbackError> {
         let (notify_rx, notify_tx) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)
             .map_err(|e| FallbackError::Spawn(e.into()))?;
         let mut cmd = Self::command(tty, &notify_tx).map_err(FallbackError::Spawn)?;
@@ -248,6 +297,8 @@ impl TtyAgent {
         let mut agent = Self { child: Some(child) };
         tracing::debug!(pid = ?agent.child.as_ref().map(|c| c.id()), "Spawned pkttyagent");
 
+        let notify_rx = tokio::net::unix::pipe::Receiver::from_owned_fd(notify_rx)
+            .map_err(FallbackError::Spawn)?;
         match tokio::time::timeout(REGISTRATION_TIMEOUT, wait_for_eof(notify_rx)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(FallbackError::Registration(e.to_string())),
@@ -329,11 +380,160 @@ impl Drop for TtyAgent {
     }
 }
 
+/// pkttyagent registered in a tmux popup. The popup is not this process's child, so two FIFOs in a private
+/// directory stand in for the notify fd and for stopping it: closing `done` makes the popup kill pkttyagent.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct PopupAgent {
+    dir: std::path::PathBuf,
+    done: Option<std::fs::File>,
+    tmux: Option<std::process::Child>,
+}
+
+#[cfg(target_os = "linux")]
+impl PopupAgent {
+    async fn register(socket: std::ffi::OsString, notice: &str) -> Result<Self, FallbackError> {
+        check_tmux().map_err(FallbackError::UntrustedTmux)?;
+        check_pkttyagent()?;
+        let dir = crate::config::runtime_dir_mkpath()
+            .map_err(FallbackError::Spawn)?
+            .join(format!("pkttyagent-popup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        nix::unistd::mkdir(&dir, nix::sys::stat::Mode::S_IRWXU)
+            .map_err(|e| FallbackError::Spawn(e.into()))?;
+        let mut agent = Self {
+            dir,
+            done: None,
+            tmux: None,
+        };
+
+        let notice_path = agent.dir.join("notice");
+        let notify_path = agent.dir.join("notify");
+        let done_path = agent.dir.join("done");
+        std::fs::write(&notice_path, notice).map_err(FallbackError::Spawn)?;
+        for fifo in [&notify_path, &done_path] {
+            nix::unistd::mkfifo(
+                fifo,
+                nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+            )
+            .map_err(|e| FallbackError::Spawn(e.into()))?;
+        }
+        let notify_rx = tokio::net::unix::pipe::OpenOptions::new()
+            .open_receiver(&notify_path)
+            .map_err(FallbackError::Spawn)?;
+
+        let mut cmd = crate::hardening::command(TMUX);
+        cmd.args([
+            "display-popup",
+            "-E",
+            "-T",
+            " mairu ",
+            "-w",
+            "90%",
+            "-h",
+            "14",
+        ])
+        .arg(Self::script(&notice_path, &notify_path, &done_path).map_err(FallbackError::Spawn)?)
+        .env_clear()
+        .envs(crate::hardening::sanitized_environment())
+        .env("TMUX", socket)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+        if let Some(pane) = std::env::var_os("TMUX_PANE") {
+            cmd.env("TMUX_PANE", pane);
+        }
+        agent.tmux = Some(cmd.spawn().map_err(FallbackError::Spawn)?);
+        tracing::debug!(dir = %agent.dir.display(), "Opened a tmux popup for pkttyagent");
+
+        let registered = async {
+            wait_for_eof(notify_rx).await?;
+            open_fifo_writer(&done_path).await
+        };
+        match tokio::time::timeout(REGISTRATION_TIMEOUT, registered).await {
+            Ok(Ok(done)) => {
+                agent.done = Some(done);
+                Ok(agent)
+            }
+            Ok(Err(e)) => Err(FallbackError::Registration(e.to_string())),
+            Err(_) => Err(FallbackError::Registration(format!(
+                "no answer from the tmux popup within {} s",
+                REGISTRATION_TIMEOUT.as_secs()
+            ))),
+        }
+    }
+
+    /// Run by the tmux server's shell: prints the notice, then becomes pkttyagent, killed once `done` is closed.
+    fn script(
+        notice: &std::path::Path,
+        notify: &std::path::Path,
+        done: &std::path::Path,
+    ) -> std::io::Result<String> {
+        let pid = std::process::id();
+        let stat = crate::platform::process::linux::procfs::Stat::read(pid)?;
+        let quote = |p: &std::path::Path| {
+            crate::authorization::shell_join(&[p.as_os_str().as_encoded_bytes().to_vec()])
+        };
+        let pkttyagent = crate::authorization::shell_join(&[
+            b"/usr/bin/env".to_vec(),
+            b"-i".to_vec(),
+            PKTTYAGENT.as_bytes().to_vec(),
+            b"--process".to_vec(),
+            format!("{pid},{}", stat.start_time).into_bytes(),
+            b"--notify-fd".to_vec(),
+            NOTIFY_FD.to_string().into_bytes(),
+        ]);
+        Ok(format!(
+            "cat {notice}; ( cat {done} >/dev/null; kill $$ ) & exec {pkttyagent} {NOTIFY_FD}>{notify}",
+            notice = quote(notice),
+            done = quote(done),
+            notify = quote(notify),
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PopupAgent {
+    fn drop(&mut self) {
+        if self.done.take().is_none() {
+            // Wakes a popup still waiting to open `done`, so that it sees end-of-file and exits.
+            let _ = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(self.dir.join("done"));
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+        if let Some(mut child) = self.tmux.take() {
+            std::thread::spawn(move || {
+                let status = child.wait();
+                tracing::debug!(status = ?status, "tmux display-popup exited");
+            });
+        }
+    }
+}
+
+/// Opening a FIFO for writing fails with `ENXIO` until the other end opens it for reading.
+#[cfg(target_os = "linux")]
+async fn open_fifo_writer(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+        {
+            Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// pkttyagent closes the notify fd once registered, or exits.
 #[cfg(target_os = "linux")]
-async fn wait_for_eof(rx: std::os::fd::OwnedFd) -> std::io::Result<()> {
+async fn wait_for_eof(mut rx: tokio::net::unix::pipe::Receiver) -> std::io::Result<()> {
     use tokio::io::AsyncReadExt;
-    let mut rx = tokio::net::unix::pipe::Receiver::from_owned_fd(rx)?;
     let mut buf = [0u8; 64];
     while rx.read(&mut buf).await? != 0 {}
     Ok(())
